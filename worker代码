@@ -1,0 +1,184 @@
+// 递归净化 JSON Schema，剔除谷歌不支持的参数
+function sanitizeSchema(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj.map(sanitizeSchema);
+
+  const clean = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (['const', '$schema', 'patternProperties'].includes(key)) {
+      continue;
+    }
+    if (key === 'anyOf' || key === 'oneOf') {
+      if (Array.isArray(val) && val.length > 0) {
+        Object.assign(clean, sanitizeSchema(val[0]));
+        continue;
+      }
+    }
+    clean[key] = sanitizeSchema(val);
+  }
+  return clean;
+}
+
+// 净化请求体并自动修补思维签名
+function sanitizeRequestBody(bodyText) {
+  try {
+    const body = JSON.parse(bodyText);
+    
+    if (body.model && typeof body.model === 'string') {
+      console.log("🔍 原始模型名称（来自客户端）:", body.model);
+      if (body.model.includes('/')) {
+        body.model = body.model.split('/').pop();
+      }
+      body.model = body.model.toLowerCase();
+      console.log("➡️ 净化后的模型名称（发送给谷歌）:", body.model);
+    }
+
+    if (body.messages && Array.isArray(body.messages)) {
+      body.messages = body.messages.map(msg => {
+        if (msg.role === 'assistant' && msg.tool_calls && Array.isArray(msg.tool_calls)) {
+          msg.tool_calls = msg.tool_calls.map(tc => {
+            if (!tc.extra_content) {
+              tc.extra_content = {
+                google: {
+                  thought_signature: "skip_thought_signature_validator"
+                }
+              };
+            } else if (tc.extra_content && tc.extra_content.google && !tc.extra_content.google.thought_signature) {
+              tc.extra_content.google.thought_signature = "skip_thought_signature_validator";
+            }
+            return tc;
+          });
+        }
+        return msg;
+      });
+    }
+    
+    if (body.tools && Array.isArray(body.tools)) {
+      body.tools = body.tools.map(tool => {
+        if (tool.type === 'function' && tool.function && tool.function.parameters) {
+          tool.function.parameters = sanitizeSchema(tool.function.parameters);
+        }
+        return tool;
+      });
+    }
+
+    if ('store' in body) delete body.store;
+    if ('reasoning_effort' in body) delete body.reasoning_effort;
+
+    return JSON.stringify(body);
+  } catch (e) {
+    return bodyText;
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url)
+    
+    // 1. 安全验证
+    const authHeader = request.headers.get('Authorization')
+    let reqToken = null
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      reqToken = authHeader.replace('Bearer ', '').trim()
+    } else {
+      reqToken = request.headers.get('x-proxy-token')
+    }
+
+    if (reqToken !== env.PROXY_TOKEN) {
+      return new Response('Forbidden: Invalid Proxy Token', { status: 403 })
+    }
+    
+    // 2. 路由转换
+    let targetURL = new URL('https://generativelanguage.googleapis.com')
+    let incomingPath = url.pathname
+    
+    if (incomingPath.endsWith('/chat/completions')) {
+      targetURL.pathname = '/v1beta/openai/chat/completions'
+    } else if (incomingPath.endsWith('/embeddings')) {
+      targetURL.pathname = '/v1beta/openai/embeddings'
+    } else if (incomingPath.endsWith('/models')) {
+      targetURL.pathname = '/v1beta/openai/models'
+    } else {
+      if (incomingPath.startsWith('/v1beta/openai')) {
+        targetURL.pathname = incomingPath
+      } else {
+        targetURL.pathname = '/v1beta/openai' + incomingPath
+      }
+    }
+    targetURL.search = url.search
+
+    // 克隆并清理 Headers
+    let newHeaders = new Headers(request.headers)
+    newHeaders.delete('x-proxy-token')
+    
+    if (env.GOOGLE_API_KEY) {
+      newHeaders.set('Authorization', `Bearer ${env.GOOGLE_API_KEY}`)
+    } else {
+      newHeaders.set('Authorization', `Bearer ${reqToken}`)
+    }
+
+    // 3. 读取并净化请求体
+    let bodyText = null;
+    if (request.method === 'POST' || request.method === 'PUT') {
+      bodyText = await request.text();
+      bodyText = sanitizeRequestBody(bodyText);
+    }
+
+    // 构建发往谷歌的请求
+    const makeGoogleRequest = () => new Request(targetURL, {
+      method: request.method,
+      headers: newHeaders,
+      body: bodyText
+    });
+
+    let response = await fetch(makeGoogleRequest())
+
+    // ⬇️ 核心新增：自动捕获 429 频控报错，延迟 2.5 秒后自动在后台重试一次 ⬇️
+    if (response.status === 429) {
+      console.log("⚠️ 触发了谷歌 429 频控限制。正在后台静默等待 2.5 秒并自动重试...");
+      
+      // 等待 2.5 秒（谷歌提示建议等待 2 秒多，2.5 秒是极稳的安全时间）
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      
+      // 重新发起请求
+      response = await fetch(makeGoogleRequest());
+      console.log("🔄 重试请求完成。状态码:", response.status);
+    }
+
+    // 如果谷歌依然返回了其他非 200 错误
+    if (response.status !== 200) {
+      const googleErrorText = await response.text();
+      console.log("❌ 谷歌最终返回了错误：", googleErrorText);
+      
+      return new Response(`Google_API_Error_${response.status}: ${googleErrorText}`, {
+        status: response.status,
+        headers: {
+          'Content-Type': 'application/json',
+          'Access-Control-Allow-Origin': '*'
+        }
+      });
+    }
+
+    // 添加跨域支持
+    let corsHeaders = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET,HEAD,POST,OPTIONS',
+      'Access-Control-Allow-Headers': request.headers.get('Access-Control-Request-Headers') || '*',
+    }
+
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { headers: corsHeaders })
+    }
+
+    let responseHeaders = new Headers(response.headers)
+    for (let [key, value] of Object.entries(corsHeaders)) {
+      responseHeaders.set(key, value)
+    }
+
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: responseHeaders
+    })
+  }
+}
