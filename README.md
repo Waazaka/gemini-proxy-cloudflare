@@ -1,3 +1,5 @@
+注意 openclaw目前中转调用gemini不支持自定义api 所以配置设置都是基于自定义openai格式！！
+
 这段 Cloudflare Workers 代码是一个**专门针对 Google Gemini API 优化的“中转适配代理”**。它不仅能帮助您在国内网络环境中顺畅调用 Gemini，还针对 AI Agent（如 OpenClaw）在调用工具和修改文件时遇到的各种顽固报错进行了深度的协议修补。
 
 以下是这段代码的优势、解决的问题以及具体的部署使用指南：
